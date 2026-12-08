@@ -1,0 +1,546 @@
+// Rice Mill Management System - draft schema derived from the EER diagram.
+// Conventions: Decimal for all money/kg/price, soft-void (isVoid + voidReason) instead of delete
+// on financial records, snake_case table names via @@map. Typos in the ER diagram are corrected.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ───────────── Enums ─────────────
+enum PaymentStatus {
+  PAID
+  PARTIAL
+  CREDIT
+}
+
+enum ProcessType {
+  PARBOILED
+  RAW
+}
+
+enum OrderStatus {
+  PENDING
+  RESERVED
+  IN_DELIVERY
+  DELIVERED
+  PARTLY_DELIVERED
+  CANCELLED
+}
+
+enum DeliveryStatus {
+  PLANNED
+  OUT_FOR_DELIVERY
+  DELIVERED
+  PARTLY_DELIVERED
+  FAILED
+}
+
+// ───────────── Auth & audit (red) ─────────────
+model UserAccount {
+  id           Int         @id @default(autoincrement())
+  userName     String      @unique
+  passwordHash String
+  createdAt    DateTime    @default(now())
+  auditLogs    AuditLog[]
+  chatLogs     AiChatLog[]
+
+  @@map("user_account")
+}
+
+model AuditLog {
+  id         Int         @id @default(autoincrement())
+  userId     Int
+  entityName String
+  entityId   Int
+  action     String
+  reason     String?
+  changedAt  DateTime    @default(now())
+  user       UserAccount @relation(fields: [userId], references: [id])
+
+  @@index([entityName, entityId])
+  @@map("audit_log")
+}
+
+// ───────────── Partners ─────────────
+model BusinessPartner {
+  id           Int            @id @default(autoincrement())
+  name         String
+  phone        String?
+  address      String?
+  deliveryArea String?
+  customerType String?
+  creditLimit  Decimal?       @db.Decimal(14, 2)
+  notes        String?
+  isSupplier   Boolean        @default(false)
+  isCustomer   Boolean        @default(false)
+  createdAt    DateTime       @default(now())
+  purchases    PaddyPurchase[]
+  salesOrders  SalesOrder[]
+  riceSales    RiceSale[]
+  byProductSales ByProductSale[]
+  expensesPaid Expense[]
+  alerts       Alert[]
+
+  @@map("business_partner")
+}
+
+// ───────────── M1 Procurement & paddy inventory ─────────────
+model PaddyType {
+  id          Int                   @id @default(autoincrement())
+  nameSi      String
+  nameEn      String
+  isActive    Boolean               @default(true)
+  purchases   PaddyPurchase[]
+  adjustments PaddyStockAdjustment[]
+  batches     ProductionBatch[]
+  news        PriceNewsItem[]
+  forecasts   PriceForecast[]
+
+  @@map("paddy_type")
+}
+
+model PaddyPurchase {
+  id            Int             @id @default(autoincrement())
+  partnerId     Int
+  paddyTypeId   Int
+  purchaseDate  DateTime        @db.Date
+  weightKg      Decimal         @db.Decimal(12, 3)
+  pricePerKg    Decimal         @db.Decimal(12, 2) // saved on every purchase
+  totalAmount   Decimal         @db.Decimal(14, 2)
+  amountPaid    Decimal         @default(0) @db.Decimal(14, 2)
+  balance       Decimal         @db.Decimal(14, 2)
+  paymentStatus PaymentStatus
+  isVoid        Boolean         @default(false)
+  voidReason    String?
+  partner       BusinessPartner @relation(fields: [partnerId], references: [id])
+  paddyType     PaddyType       @relation(fields: [paddyTypeId], references: [id])
+  payments      Payment[]
+
+  @@index([partnerId, purchaseDate])
+  @@index([paddyTypeId, purchaseDate])
+  @@map("paddy_purchase")
+}
+
+model PaddyStockAdjustment {
+  id          Int       @id @default(autoincrement())
+  paddyTypeId Int
+  adjDate     DateTime  @db.Date
+  quantityKg  Decimal   @db.Decimal(12, 3) // +/-
+  reason      String
+  note        String?
+  paddyType   PaddyType @relation(fields: [paddyTypeId], references: [id])
+
+  @@map("paddy_stock_adjustment")
+}
+
+// ───────────── M2 Production & rice inventory ─────────────
+model Product {
+  id           Int                  @id @default(autoincrement())
+  productName  String
+  saleForm     String               // e.g. packed / loose
+  isActive     Boolean              @default(true)
+  batches      ProductionBatch[]
+  sellingPrices SellingPrice[]
+  orderLines   OrderLine[]
+  saleLines    SaleLine[]
+  adjustments  RiceStockAdjustment[]
+  alerts       Alert[]
+
+  @@map("product")
+}
+
+model ProductionBatch {
+  id          Int         @id @default(autoincrement())
+  batchDate   DateTime    @db.Date
+  paddyTypeId Int
+  productId   Int
+  processType ProcessType
+  inputKg     Decimal     @db.Decimal(12, 3)
+  outputKg    Decimal     @db.Decimal(12, 3)
+  yieldPct    Decimal?    @db.Decimal(6, 2) // computed server-side
+  isVoid      Boolean     @default(false)
+  voidReason  String?
+  paddyType   PaddyType   @relation(fields: [paddyTypeId], references: [id])
+  product     Product     @relation(fields: [productId], references: [id])
+  alerts      Alert[]
+
+  @@index([batchDate])
+  @@map("production_batch")
+}
+
+model RiceStockAdjustment {
+  id         Int      @id @default(autoincrement())
+  productId  Int
+  adjDate    DateTime @db.Date
+  quantityKg Decimal  @db.Decimal(12, 3) // +/-
+  reason     String
+  note       String?
+  product    Product  @relation(fields: [productId], references: [id])
+
+  @@map("rice_stock_adjustment")
+}
+
+model SellingPrice {
+  id            Int       @id @default(autoincrement())
+  productId     Int
+  pricePerKg    Decimal   @db.Decimal(12, 2)
+  effectiveFrom DateTime  @db.Date
+  effectiveTo   DateTime? @db.Date
+  product       Product   @relation(fields: [productId], references: [id])
+
+  @@index([productId, effectiveFrom])
+  @@map("selling_price")
+}
+
+// ───────────── M3 Sales, orders, by-products ─────────────
+model SalesOrder {
+  id           Int             @id @default(autoincrement())
+  partnerId    Int
+  orderDate    DateTime        @db.Date
+  requiredDate DateTime?       @db.Date
+  status       OrderStatus     @default(PENDING)
+  notes        String?
+  partner      BusinessPartner @relation(fields: [partnerId], references: [id])
+  lines        OrderLine[]
+  sales        RiceSale[]
+  stops        DeliveryStop[]
+
+  @@map("sales_order")
+}
+
+model OrderLine {
+  id            Int          @id @default(autoincrement())
+  orderId       Int
+  productId     Int
+  quantityKg    Decimal      @db.Decimal(12, 3)
+  packageSizeKg Decimal?     @db.Decimal(8, 3)
+  packs         Int?
+  reservedKg    Decimal      @default(0) @db.Decimal(12, 3)
+  order         SalesOrder   @relation(fields: [orderId], references: [id])
+  product       Product      @relation(fields: [productId], references: [id])
+  stopLines     StopLine[]
+
+  @@map("order_line")
+}
+
+model RiceSale {
+  id            Int             @id @default(autoincrement())
+  orderId       Int?
+  stopId        Int?
+  partnerId     Int
+  saleDate      DateTime        @db.Date
+  totalAmount   Decimal         @db.Decimal(14, 2)
+  amountPaid    Decimal         @default(0) @db.Decimal(14, 2)
+  balance       Decimal         @db.Decimal(14, 2)
+  paymentStatus PaymentStatus
+  isVoid        Boolean         @default(false)
+  voidReason    String?
+  order         SalesOrder?     @relation(fields: [orderId], references: [id])
+  stop          DeliveryStop?   @relation(fields: [stopId], references: [id])
+  partner       BusinessPartner @relation(fields: [partnerId], references: [id])
+  lines         SaleLine[]
+  payments      Payment[]
+
+  @@index([partnerId, saleDate])
+  @@map("rice_sale")
+}
+
+model SaleLine {
+  id          Int      @id @default(autoincrement())
+  saleId      Int
+  productId   Int
+  packs       Int?
+  packSizeKg  Decimal? @db.Decimal(8, 3)
+  quantityKg  Decimal  @db.Decimal(12, 3)
+  pricePerKg  Decimal  @db.Decimal(12, 2) // saved on every sale line
+  lineTotal   Decimal  @db.Decimal(14, 2)
+  sale        RiceSale @relation(fields: [saleId], references: [id])
+  product     Product  @relation(fields: [productId], references: [id])
+
+  @@map("sale_line")
+}
+
+model ByProduct {
+  id          Int             @id @default(autoincrement())
+  nameSi      String
+  nameEn      String
+  pricePerKg  Decimal?        @db.Decimal(12, 2) // default/list price
+  isActive    Boolean         @default(true)
+  sales       ByProductSale[]
+
+  @@map("by_product")
+}
+
+model ByProductSale {
+  id            Int             @id @default(autoincrement())
+  byProductId   Int
+  partnerId     Int
+  saleDate      DateTime        @db.Date
+  quantityKg    Decimal         @db.Decimal(12, 3)
+  pricePerKg    Decimal         @db.Decimal(12, 2)
+  totalAmount   Decimal         @db.Decimal(14, 2)
+  amountPaid    Decimal         @default(0) @db.Decimal(14, 2)
+  balance       Decimal         @db.Decimal(14, 2)
+  paymentStatus PaymentStatus
+  isVoid        Boolean         @default(false)
+  voidReason    String?
+  byProduct     ByProduct       @relation(fields: [byProductId], references: [id])
+  partner       BusinessPartner @relation(fields: [partnerId], references: [id])
+  payments      Payment[]
+
+  @@map("by_product_sale")
+}
+
+// ───────────── Delivery ─────────────
+model DeliveryRun {
+  id          Int            @id @default(autoincrement())
+  runDate     DateTime       @db.Date
+  vehicleType String?
+  startTime   DateTime?
+  endTime     DateTime?
+  status      DeliveryStatus @default(PLANNED)
+  distanceKm  Decimal?       @db.Decimal(8, 2)
+  stops       DeliveryStop[]
+  expenses    Expense[]
+
+  @@map("delivery_run")
+}
+
+model DeliveryStop {
+  id          Int            @id @default(autoincrement())
+  runId       Int
+  orderId     Int
+  stopNo      Int
+  plannedEta  DateTime?
+  deliveredAt DateTime?
+  status      DeliveryStatus @default(PLANNED)
+  note        String?
+  run         DeliveryRun    @relation(fields: [runId], references: [id])
+  order       SalesOrder     @relation(fields: [orderId], references: [id])
+  lines       StopLine[]
+  sales       RiceSale[]
+
+  @@unique([runId, stopNo])
+  @@map("delivery_stop")
+}
+
+model StopLine {
+  id          Int          @id @default(autoincrement())
+  stopId      Int
+  orderLineId Int
+  deliveredKg Decimal      @db.Decimal(12, 3)
+  stop        DeliveryStop @relation(fields: [stopId], references: [id])
+  orderLine   OrderLine    @relation(fields: [orderLineId], references: [id])
+
+  @@map("stop_line")
+}
+
+// ───────────── M4 Finance & payroll ─────────────
+// One payment table for farmers, shops and by-product customers.
+// EXACTLY ONE of the three FKs must be set -> enforce with a CHECK constraint in a raw SQL migration.
+model Payment {
+  id               Int            @id @default(autoincrement())
+  paymentDate      DateTime       @db.Date
+  amount           Decimal        @db.Decimal(14, 2)
+  method           String
+  note             String?
+  paddyPurchaseId  Int?
+  riceSaleId       Int?
+  byProductSaleId  Int?
+  paddyPurchase    PaddyPurchase? @relation(fields: [paddyPurchaseId], references: [id])
+  riceSale         RiceSale?      @relation(fields: [riceSaleId], references: [id])
+  byProductSale    ByProductSale? @relation(fields: [byProductSaleId], references: [id])
+
+  @@map("payment")
+}
+
+model Expense {
+  id             Int              @id @default(autoincrement())
+  expenseDate    DateTime         @db.Date
+  category       String
+  description    String?
+  amount         Decimal          @db.Decimal(14, 2)
+  deliveryRunId  Int?             // hired transport linked to a run
+  payeePartnerId Int?
+  deliveryRun    DeliveryRun?     @relation(fields: [deliveryRunId], references: [id])
+  payeePartner   BusinessPartner? @relation(fields: [payeePartnerId], references: [id])
+
+  @@map("expense")
+}
+
+model CashBookDay {
+  dayDate      DateTime @id @db.Date
+  openingCash  Decimal  @db.Decimal(14, 2)
+  cashIn       Decimal  @db.Decimal(14, 2)
+  cashOut      Decimal  @db.Decimal(14, 2)
+  expectedCash Decimal  @db.Decimal(14, 2)
+  countedCash  Decimal? @db.Decimal(14, 2)
+  difference   Decimal? @db.Decimal(14, 2)
+  note         String?
+
+  @@map("cash_book_day")
+}
+
+model Employee {
+  id          Int                @id @default(autoincrement())
+  name        String
+  basicSalary Decimal            @db.Decimal(12, 2)
+  isActive    Boolean            @default(true)
+  adjustments SalaryAdjustment[]
+  payments    SalaryPayment[]
+  leaves      LeaveRecord[]
+
+  @@map("employee")
+}
+
+model SalaryAdjustment {
+  id         Int      @id @default(autoincrement())
+  employeeId Int
+  adjDate    DateTime @db.Date
+  type       String   // ADVANCE | BONUS
+  amount     Decimal  @db.Decimal(12, 2)
+  note       String?
+  employee   Employee @relation(fields: [employeeId], references: [id])
+
+  @@map("salary_adjustment")
+}
+
+model SalaryPayment {
+  id           Int      @id @default(autoincrement())
+  employeeId   Int
+  salaryMonth  DateTime @db.Date // first day of the month
+  basicSalary  Decimal  @db.Decimal(12, 2)
+  daysWorked   Int
+  daysInMonth  Int
+  leaveDays    Int      @default(0)
+  basicPaid    Decimal  @db.Decimal(12, 2)
+  bonusTotal   Decimal  @default(0) @db.Decimal(12, 2)
+  advancedTotal Decimal @default(0) @db.Decimal(12, 2)
+  netSalary    Decimal  @db.Decimal(12, 2)
+  paidDate     DateTime? @db.Date
+  employee     Employee @relation(fields: [employeeId], references: [id])
+
+  @@unique([employeeId, salaryMonth])
+  @@map("salary_payment")
+}
+
+model LeaveRecord {
+  id          Int      @id @default(autoincrement())
+  employeeId  Int
+  salaryMonth DateTime @db.Date
+  leaveDays   Int
+  employee    Employee @relation(fields: [employeeId], references: [id])
+
+  @@map("leave_record")
+}
+
+// ───────────── M5 AI intelligence (purple / white) ─────────────
+model Alert {
+  id             Int             @id @default(autoincrement())
+  alertType      String
+  severity       String
+  status         String          @default("OPEN") // OPEN | ACKNOWLEDGED | DISMISSED
+  title          String
+  messageEn      String?
+  messageSi      String?
+  facts          Json?           // numbers computed by the server; the LLM only explains these
+  partnerId      Int?
+  batchId        Int?
+  productId      Int?
+  acknowledgedAt DateTime?
+  createdAt      DateTime        @default(now())
+  partner        BusinessPartner? @relation(fields: [partnerId], references: [id])
+  batch          ProductionBatch? @relation(fields: [batchId], references: [id])
+  product        Product?         @relation(fields: [productId], references: [id])
+  notifications  Notification[]
+
+  @@map("alert")
+}
+
+model AlertSetting {
+  id             Int      @id @default(autoincrement())
+  alertType      String   @unique
+  thresholdValue Decimal? @db.Decimal(14, 4)
+  channel        String
+  isEnabled      Boolean  @default(true)
+
+  @@map("alert_setting")
+}
+
+model AiSummary {
+  id            Int            @id @default(autoincrement())
+  periodType    String         // WEEKLY | MONTHLY | DAILY_BRIEF
+  periodStart   DateTime       @db.Date
+  periodEnd     DateTime       @db.Date
+  contentEn     String
+  contentSi     String
+  generatedAt   DateTime       @default(now())
+  notifications Notification[]
+
+  @@map("ai_summary")
+}
+
+model Notification {
+  id             Int        @id @default(autoincrement())
+  alertId        Int?
+  summaryId      Int?
+  channel        String     // in-app | email | sms
+  deliveryStatus String
+  sentAt         DateTime?
+  alert          Alert?     @relation(fields: [alertId], references: [id])
+  summary        AiSummary? @relation(fields: [summaryId], references: [id])
+
+  @@map("notification")
+}
+
+model AiChatLog {
+  id          Int         @id @default(autoincrement())
+  userId      Int
+  question    String
+  answer      String
+  language    String      // si | en
+  toolsCalled Json?       // read-only tools only
+  createdAt   DateTime    @default(now())
+  user        UserAccount @relation(fields: [userId], references: [id])
+
+  @@map("ai_chat_log")
+}
+
+model PriceNewsItem {
+  id          Int        @id @default(autoincrement())
+  paddyTypeId Int?
+  source      String
+  title       String
+  url         String
+  summaryEn   String?
+  summarySi   String?
+  direction   String?
+  confidence  Decimal?   @db.Decimal(5, 2)
+  publishedAt DateTime?
+  fetchedAt   DateTime   @default(now())
+  paddyType   PaddyType? @relation(fields: [paddyTypeId], references: [id])
+
+  @@unique([url])
+  @@map("price_news_item")
+}
+
+model PriceForecast {
+  id                 Int       @id @default(autoincrement())
+  paddyTypeId        Int
+  forecastDate       DateTime  @db.Date
+  horizonDate        DateTime  @db.Date
+  expectedPricePerKg Decimal   @db.Decimal(12, 2)
+  direction          String?
+  confidence         Decimal?  @db.Decimal(5, 2)
+  signals            Json?
+  method             String?
+  createdAt          DateTime  @default(now())
+  paddyType          PaddyType @relation(fields: [paddyTypeId], references: [id])
+
+  @@map("price_forecast")
+}
